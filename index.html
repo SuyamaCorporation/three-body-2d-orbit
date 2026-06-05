@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>三体問題 2D 軌道シミュ</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-50 text-slate-800">
+<main class="max-w-4xl mx-auto p-4">
+  <h1 class="text-2xl font-bold mb-2">三体問題 2D 軌道シミュ</h1>
+  <p class="text-sm text-slate-600 mb-4">3 質点の重力相互作用を Velocity Verlet 法で数値計算（G=1, dt=0.01）。プリセット 5 種または手動設定。</p>
+
+  <section class="bg-white rounded shadow p-4 mb-4">
+    <div class="flex flex-wrap gap-2 items-center mb-3 text-sm">
+      <label>プリセット:
+        <select id="preset" class="border rounded p-1">
+          <option value="fig8">フィギュア8</option>
+          <option value="lagrange">均衡三角(L4)</option>
+          <option value="sem">太陽-地球-月</option>
+          <option value="random">ランダム</option>
+          <option value="collide">衝突コース</option>
+        </select>
+      </label>
+      <button id="apply" class="bg-blue-600 text-white px-3 py-1 rounded">適用</button>
+      <button id="play" class="bg-emerald-600 text-white px-3 py-1 rounded">▶</button>
+      <button id="pause" class="bg-amber-500 text-white px-3 py-1 rounded">⏸</button>
+      <button id="reset" class="bg-slate-500 text-white px-3 py-1 rounded">Reset</button>
+      <label>速度:
+        <input id="speed" type="range" min="0.5" max="3" step="0.1" value="1" class="w-24">
+        <span id="speedVal" class="font-bold">1.0</span>x
+      </label>
+    </div>
+
+    <canvas id="cv" width="600" height="600" class="border rounded mx-auto block" style="background:#0a0e1f"></canvas>
+
+    <div class="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-sm" id="bodyControls"></div>
+  </section>
+
+  <section class="bg-white rounded shadow p-4 text-sm">
+    <h2 class="font-bold mb-2">使い方</h2>
+    <ol class="list-decimal ml-5 space-y-1 text-slate-700">
+      <li>プリセットを選び「適用」</li>
+      <li>各質点の質量・位置・初速をスライダで調整</li>
+      <li>▶ で再生、⏸ で一時停止、Reset で初期状態へ</li>
+      <li>速度スライダで時間スケール調整</li>
+    </ol>
+    <p class="mt-2 text-xs text-slate-500">注意: 三体問題は一般にカオス的で、数値積分の精度を超えると軌道は徐々に発散します。</p>
+  </section>
+</main>
+
+<script>
+'use strict';
+const KEY = 'app-factory-three-body-2d-orbit-v1';
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+const G = 1, DT = 0.01;
+const COLORS = ['#ef4444','#3b82f6','#10b981'];
+
+let bodies = [];
+let initial = null;
+let running = false;
+let speed = 1;
+
+const PRESETS = {
+  fig8: [
+    {m:1, x:0.97000436, y:-0.24308753, vx:0.466203685, vy:0.43236573},
+    {m:1, x:-0.97000436, y:0.24308753, vx:0.466203685, vy:0.43236573},
+    {m:1, x:0, y:0, vx:-0.93240737, vy:-0.86473146}
+  ],
+  lagrange: [
+    {m:3, x:-0.5, y:0, vx:0, vy:-0.5},
+    {m:3, x:0.5, y:0, vx:0, vy:0.5},
+    {m:3, x:0, y:0.866, vx:0.5*0.866, vy:0}
+  ],
+  sem: [
+    {m:5, x:0, y:0, vx:0, vy:0},
+    {m:0.5, x:2, y:0, vx:0, vy:1.58},
+    {m:0.05, x:2.3, y:0, vx:0, vy:1.95}
+  ],
+  random: null, // 動的生成
+  collide: [
+    {m:2, x:-2, y:0, vx:0.5, vy:0.2},
+    {m:2, x:2, y:0, vx:-0.5, vy:-0.2},
+    {m:1, x:0, y:2, vx:0, vy:0}
+  ]
+};
+
+function genRandom(){
+  const arr = [];
+  for (let i=0;i<3;i++){
+    arr.push({
+      m: 1 + Math.random()*2,
+      x: (Math.random()-0.5)*4,
+      y: (Math.random()-0.5)*4,
+      vx: (Math.random()-0.5)*1,
+      vy: (Math.random()-0.5)*1
+    });
+  }
+  return arr;
+}
+
+function applyPreset(name){
+  let data;
+  if (name === 'random') data = genRandom();
+  else data = JSON.parse(JSON.stringify(PRESETS[name]));
+  bodies = data.map(b => ({...b, ax:0, ay:0, trail:[]}));
+  initial = JSON.parse(JSON.stringify(data));
+  ctx.fillStyle = '#0a0e1f';
+  ctx.fillRect(0,0,W,H);
+  renderControls();
+  draw();
+}
+
+function renderControls(){
+  const cont = document.getElementById('bodyControls');
+  cont.innerHTML='';
+  bodies.forEach((b,i)=>{
+    const div = document.createElement('div');
+    div.className = 'border rounded p-2';
+    div.innerHTML = `
+      <div class="font-bold" style="color:${COLORS[i]}">質点 ${i+1}</div>
+      <label class="block">質量 <span id="m${i}v">${b.m.toFixed(2)}</span><input type="range" min="0.5" max="5" step="0.1" value="${b.m}" data-i="${i}" data-k="m" class="w-full"></label>
+      <label class="block">x <span id="x${i}v">${b.x.toFixed(2)}</span><input type="range" min="-3" max="3" step="0.1" value="${b.x}" data-i="${i}" data-k="x" class="w-full"></label>
+      <label class="block">y <span id="y${i}v">${b.y.toFixed(2)}</span><input type="range" min="-3" max="3" step="0.1" value="${b.y}" data-i="${i}" data-k="y" class="w-full"></label>
+      <label class="block">vx <span id="vx${i}v">${b.vx.toFixed(2)}</span><input type="range" min="-2" max="2" step="0.05" value="${b.vx}" data-i="${i}" data-k="vx" class="w-full"></label>
+      <label class="block">vy <span id="vy${i}v">${b.vy.toFixed(2)}</span><input type="range" min="-2" max="2" step="0.05" value="${b.vy}" data-i="${i}" data-k="vy" class="w-full"></label>
+    `;
+    cont.appendChild(div);
+  });
+  cont.querySelectorAll('input[type=range]').forEach(inp=>{
+    inp.addEventListener('input', e=>{
+      const i = parseInt(e.target.dataset.i);
+      const k = e.target.dataset.k;
+      const v = parseFloat(e.target.value);
+      bodies[i][k] = v;
+      initial[i][k] = v;
+      document.getElementById(`${k}${i}v`).textContent = v.toFixed(2);
+      if (!running){ bodies.forEach(b=>b.trail=[]); draw(); }
+    });
+  });
+}
+
+function computeAccel(){
+  bodies.forEach(b=>{ b.ax=0; b.ay=0; });
+  for (let i=0;i<bodies.length;i++){
+    for (let j=i+1;j<bodies.length;j++){
+      const a = bodies[i], b = bodies[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const r2 = dx*dx + dy*dy + 0.001; // softening
+      const r = Math.sqrt(r2);
+      const f = G / r2;
+      a.ax += f * dx / r * b.m;
+      a.ay += f * dy / r * b.m;
+      b.ax -= f * dx / r * a.m;
+      b.ay -= f * dy / r * a.m;
+    }
+  }
+}
+
+function step(){
+  // Velocity Verlet
+  computeAccel();
+  bodies.forEach(b=>{
+    b.x += b.vx*DT + 0.5*b.ax*DT*DT;
+    b.y += b.vy*DT + 0.5*b.ay*DT*DT;
+    b._ax = b.ax;
+    b._ay = b.ay;
+  });
+  computeAccel();
+  bodies.forEach(b=>{
+    b.vx += 0.5*(b._ax + b.ax)*DT;
+    b.vy += 0.5*(b._ay + b.ay)*DT;
+  });
+}
+
+function draw(){
+  // 残像（α 0.05 で背景塗り）
+  ctx.fillStyle = 'rgba(10,14,31,0.05)';
+  ctx.fillRect(0,0,W,H);
+  bodies.forEach((b,i)=>{
+    const px = W/2 + b.x * 80;
+    const py = H/2 + b.y * 80;
+    b.trail.push({x:px, y:py});
+    if (b.trail.length > 500) b.trail.shift();
+    // trail
+    ctx.strokeStyle = COLORS[i];
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let k=0;k<b.trail.length;k++){
+      const p = b.trail[k];
+      if (k===0) ctx.moveTo(p.x,p.y); else ctx.lineTo(p.x,p.y);
+    }
+    ctx.stroke();
+    // body
+    ctx.fillStyle = COLORS[i];
+    ctx.beginPath();
+    ctx.arc(px, py, Math.max(3, b.m*3), 0, 2*Math.PI);
+    ctx.fill();
+  });
+}
+
+function loop(){
+  if (!running) return;
+  const steps = Math.max(1, Math.round(speed*2));
+  for (let s=0; s<steps; s++) step();
+  draw();
+  requestAnimationFrame(loop);
+}
+
+document.getElementById('apply').addEventListener('click', ()=>{
+  applyPreset(document.getElementById('preset').value);
+});
+document.getElementById('play').addEventListener('click', ()=>{
+  if (!running){ running = true; loop(); }
+});
+document.getElementById('pause').addEventListener('click', ()=>{ running = false; });
+document.getElementById('reset').addEventListener('click', ()=>{
+  running = false;
+  bodies = initial.map(b => ({...b, ax:0, ay:0, trail:[]}));
+  ctx.fillStyle = '#0a0e1f';
+  ctx.fillRect(0,0,W,H);
+  renderControls();
+  draw();
+});
+document.getElementById('speed').addEventListener('input', e=>{
+  speed = parseFloat(e.target.value);
+  document.getElementById('speedVal').textContent = speed.toFixed(1);
+  localStorage.setItem(KEY, JSON.stringify({speed}));
+});
+
+const pref = (()=>{ try { return JSON.parse(localStorage.getItem(KEY))||{}; } catch(e){ return {}; } })();
+if (pref.speed){ speed = pref.speed; document.getElementById('speed').value = speed; document.getElementById('speedVal').textContent = speed.toFixed(1); }
+
+applyPreset('fig8');
+</script>
+</body>
+</html>
